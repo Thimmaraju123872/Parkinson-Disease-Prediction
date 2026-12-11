@@ -1,0 +1,330 @@
+"""
+Ensemble prediction system for multiple deep learning models
+Currently uses existing model, structured to easily add 4 models later
+"""
+import numpy as np
+from typing import List, Dict, Tuple, Optional
+import os
+from datetime import datetime
+
+# Try to import TensorFlow
+try:
+    import tensorflow as tf
+    TF_AVAILABLE = True
+except ImportError:
+    TF_AVAILABLE = False
+    tf = None
+
+# Try to import PyTorch
+try:
+    import torch
+    import torch.nn as nn
+    TORCH_AVAILABLE = True
+except (ImportError, AttributeError, OSError) as e:
+    TORCH_AVAILABLE = False
+    torch = None
+    print(f"PyTorch not available (optional): {e}")
+
+
+class EnsemblePredictor:
+    """
+    Ensemble predictor that combines predictions from multiple models
+    """
+    
+    def __init__(self):
+        self.models = {}
+        self.model_names = []
+        self.model_types = {}  # 'tensorflow' or 'pytorch'
+        self.is_loaded = False
+    
+    def load_model(self, name: str, model_path: str, model_type: str = 'tensorflow'):
+        """
+        Load a single model
+        
+        Args:
+            name: Model name (e.g., 'EfficientNetB3', 'DenseNet121')
+            model_path: Path to model file
+            model_type: 'tensorflow', 'pytorch', or 'sklearn'
+        """
+        try:
+            if model_type == 'tensorflow' and TF_AVAILABLE:
+                model = tf.keras.models.load_model(model_path)
+                model.trainable = False  # Set to evaluation mode
+                self.models[name] = model
+                self.model_types[name] = 'tensorflow'
+                print(f"[OK] Loaded {name} (TensorFlow) from {model_path}")
+                
+            elif model_type == 'pytorch' and TORCH_AVAILABLE:
+                try:
+                    # Import model architectures
+                    from pytorch_models import load_pytorch_model
+                    
+                    # Determine model type from name
+                    name_lower = name.lower()
+                    if 'resnet' in name_lower:
+                        arch_type = 'resnet50'
+                    elif 'densenet' in name_lower:
+                        arch_type = 'densenet121'
+                    elif 'efficientnet' in name_lower:
+                        if 'b3' in name_lower or '_b3' in name_lower:
+                            arch_type = 'efficientnet_b3'
+                        elif 'b0' in name_lower or '_b0' in name_lower:
+                            arch_type = 'efficientnet_b0'
+                        else:
+                            print(f"[WARNING] Unknown EfficientNet variant for {name}, skipping")
+                            return False
+                    else:
+                        print(f"[WARNING] Unknown PyTorch architecture for {name}, skipping")
+                        return False
+                    
+                    # Load model with architecture
+                    model = load_pytorch_model(model_path, model_type=arch_type, num_classes=3)
+                    self.models[name] = model
+                    self.model_types[name] = 'pytorch'
+                    print(f"[OK] Loaded {name} (PyTorch) from {model_path}")
+                    
+                except Exception as e:
+                    print(f"[ERROR] Failed to load PyTorch model {name}: {e}")
+                    return False
+                
+            elif model_type == 'sklearn':
+                # Load sklearn/pickle models
+                import joblib
+                model = joblib.load(model_path)
+                self.models[name] = model
+                self.model_types[name] = 'sklearn'
+                print(f"[OK] Loaded {name} (sklearn/pickle) from {model_path}")
+                
+            else:
+                print(f"[WARNING] {model_type} not available, skipping {name}")
+                return False
+            
+            if name not in self.model_names:
+                self.model_names.append(name)
+            self.is_loaded = True
+            return True
+            
+        except Exception as e:
+            print(f"[ERROR] Error loading {name}: {e}")
+            return False
+    
+    def load_ensemble_models(self, model_configs: List[Dict]):
+        """
+        Load multiple models from configuration
+        
+        Args:
+            model_configs: List of dicts with keys: name, path, type
+        """
+        loaded_count = 0
+        for config in model_configs:
+            if self.load_model(
+                config['name'],
+                config['path'],
+                config.get('type', 'tensorflow')
+            ):
+                loaded_count += 1
+        
+        print(f"\n[ENSEMBLE] {loaded_count}/{len(model_configs)} models loaded")
+        return loaded_count > 0
+    
+    def predict_single_model(self, model_name: str, preprocessed_input, model_type: str):
+        """
+        Get prediction from a single model
+        """
+        model = self.models[model_name]
+        
+        try:
+            if model_type == 'tensorflow':
+                prediction = model.predict(preprocessed_input, verbose=0)
+                if len(prediction.shape) > 1:
+                    prob = float(prediction[0][0]) if prediction.shape[1] > 1 else float(prediction[0])
+                else:
+                    prob = float(prediction[0])
+                return prob
+                
+            elif model_type == 'pytorch':
+                from pytorch_prediction_helper import predict_pytorch_3class
+                probs_dict = predict_pytorch_3class(model, preprocessed_input)
+                # Class 1 is Parkinson's in our training setup
+                if isinstance(probs_dict, dict):
+                    return probs_dict.get(1, 0.0)
+                return float(probs_dict)
+            
+            elif model_type == 'sklearn':
+                if hasattr(model, 'predict_proba'):
+                    proba = model.predict_proba(preprocessed_input)
+                    return float(proba[0][1]) if proba.shape[1] == 2 else proba[0]
+                else:
+                    pred = model.predict(preprocessed_input)
+                    return float(pred[0])
+                    
+        except Exception as e:
+            import traceback
+            error_details = traceback.format_exc()
+            with open("prediction_errors.txt", "a") as f:
+                f.write(f"\nError predicting with {model_name} at {datetime.now().isoformat()}:\n")
+                f.write(error_details)
+            print(f"Error predicting with {model_name}: {e}")
+            return None
+    
+    def predict_ensemble(self, preprocessed_input, use_tensorflow: bool = True, modality: Optional[str] = None):
+        """
+        Get consensus prediction from all loaded models
+        """
+        if not self.is_loaded or len(self.models) == 0:
+            raise ValueError("No models loaded. Load models first.")
+        
+        individual_predictions = {}
+        probabilities = []
+        
+        # Use a local copy to avoid per-model modifications affecting other models
+        current_input = preprocessed_input
+        
+        selected_models = self.model_names
+        if modality:
+            prefix = f"{modality.strip()}_".lower()
+            selected_models = [name for name in self.model_names if name.lower().startswith(prefix)]
+            if not selected_models:
+                raise ValueError(f"No models loaded for modality: {modality}")
+
+        for model_name in selected_models:
+            model_type = self.model_types[model_name]
+            
+            # Convert input format if needed (only if current_input is not the right type)
+            model_input = current_input
+            if use_tensorflow and model_type == 'pytorch':
+                if isinstance(model_input, np.ndarray):
+                    model_input = torch.from_numpy(model_input).float()
+            elif not use_tensorflow and model_type == 'tensorflow':
+                if isinstance(model_input, torch.Tensor):
+                    model_input = model_input.numpy()
+            
+            prob = self.predict_single_model(model_name, model_input, model_type)
+            
+            if prob is not None:
+                individual_predictions[model_name] = prob
+                probabilities.append(prob)
+        
+        if len(probabilities) == 0:
+            raise ValueError("No valid predictions from any model")
+        
+        consensus_probability = np.mean(probabilities)
+        std_dev = np.std(probabilities)
+        confidence = 1.0 - min(std_dev, 1.0)
+        
+        return {
+            'consensus_probability': float(consensus_probability),
+            'individual_predictions': individual_predictions,
+            'confidence': float(confidence),
+            'num_models': len(probabilities),
+            'std_dev': float(std_dev)
+        }
+    
+    def get_model_info(self):
+        """Get information about loaded models"""
+        return {
+            'loaded_models': self.model_names,
+            'model_types': self.model_types,
+            'total_models': len(self.models),
+            'is_ready': self.is_loaded and len(self.models) > 0
+        }
+
+
+# Global ensemble predictor instance
+ensemble_predictor = EnsemblePredictor()
+
+
+def initialize_ensemble_models():
+    """
+    Initialize ensemble models
+    """
+    global ensemble_predictor
+    
+    # Get the directory where this script is located
+    backend_dir = os.path.dirname(os.path.abspath(__file__))
+    
+    model_configs = [
+        # MRI Models (PyTorch)
+        {
+            'name': 'MRI_DenseNet121',
+            'path': os.path.join(backend_dir, 'models/Parkinson_mri/best_densenet121.pth'),
+            'type': 'pytorch'
+        },
+        {
+            'name': 'MRI_ResNet50',
+            'path': os.path.join(backend_dir, 'models/Parkinson_mri/best_resnet50.pth'),
+            'type': 'pytorch'
+        },
+        {
+            'name': 'MRI_EfficientNetB0',
+            'path': os.path.join(backend_dir, 'models/Parkinson_mri/best_efficientnet_b0.pth'),
+            'type': 'pytorch'
+        },
+        {
+            'name': 'MRI_EfficientNetB3',
+            'path': os.path.join(backend_dir, 'models/Parkinson_mri/best_efficientnet_b3.pth'),
+            'type': 'pytorch'
+        },
+        # Handwriting Models
+        {
+            'name': 'Handwriting_HOG_SVM',
+            'path': os.path.join(backend_dir, 'models/Parkinson_handwriting/hog_svm_open_set.pkl'),
+            'type': 'sklearn'
+        },
+        {
+            'name': 'Handwriting_LBP_RF',
+            'path': os.path.join(backend_dir, 'models/Parkinson_handwriting/lbp_rf_open_set.pkl'),
+            'type': 'sklearn'
+        },
+        {
+            'name': 'Handwriting_MobileNet_SVM',
+            'path': os.path.join(backend_dir, 'models/Parkinson_handwriting/mobilenet_svm_open_set.pkl'),
+            'type': 'sklearn'
+        },
+        {
+            'name': 'Handwriting_Ensemble',
+            'path': os.path.join(backend_dir, 'models/Parkinson_handwriting/parkinson_ensemble_open_set.pkl'),
+            'type': 'sklearn'
+        },
+        # Voice Models
+        {
+            'name': 'Voice_XGBoost',
+            'path': os.path.join(backend_dir, 'models/parkinsons_voice/xgboost_parkinson_voice.pkl'),
+            'type': 'sklearn'
+        },
+        {
+            'name': 'Voice_RandomForest',
+            'path': os.path.join(backend_dir, 'models/parkinsons_voice/random_forest_parkinson_voice.pkl'),
+            'type': 'sklearn'
+        },
+        {
+            'name': 'Voice_SVM',
+            'path': os.path.join(backend_dir, 'models/parkinsons_voice/svm_parkinson_voice.pkl'),
+            'type': 'sklearn'
+        },
+        {
+            'name': 'Voice_Ensemble',
+            'path': os.path.join(backend_dir, 'models/parkinsons_voice/ensemble_parkinson_voice.pkl'),
+            'type': 'sklearn'
+        },
+        # CSV Model
+        {
+            'name': 'CSV_XGBoost',
+            'path': os.path.join(backend_dir, 'models/parkinsions_csv/parkinson_xgboost.pkl'),
+            'type': 'sklearn'
+        }
+    ]
+    
+    existing_configs = []
+    for config in model_configs:
+        if os.path.exists(config['path']):
+            existing_configs.append(config)
+        else:
+            print(f"[WARNING] Model file not found: {config['path']}")
+    
+    if len(existing_configs) > 0:
+        ensemble_predictor.load_ensemble_models(existing_configs)
+        return True
+    else:
+        print("[WARNING] No ensemble models loaded")
+        return False
